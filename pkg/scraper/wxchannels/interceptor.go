@@ -35,12 +35,11 @@ var (
 	script_href_reg = regexp.MustCompile(`href="([^"]{1,})\.js"`)
 
 	// JavaScript processing related regex patterns
-	js_dep_reg          = regexp.MustCompile(`"js/([^"]{1,})\.js"`)
-	js_from_reg         = regexp.MustCompile(`from {0,1}"([^"]{1,})\.js"`)
-	js_lazy_import_reg  = regexp.MustCompile(`import\("([^"]{1,})\.js"\)`)
-	js_import_reg       = regexp.MustCompile(`import {0,1}"([^"]{1,})\.js"`)
-	js_export_reg       = regexp.MustCompile(`exports?\s*\{`)
-	js_export_block_reg = regexp.MustCompile(`exports?\s*\{([^}]*)\}`)
+	js_dep_reg         = regexp.MustCompile(`"js/([^"]{1,})\.js"`)
+	js_from_reg        = regexp.MustCompile(`from {0,1}"([^"]{1,})\.js"`)
+	js_lazy_import_reg = regexp.MustCompile(`import\("([^"]{1,})\.js"\)`)
+	js_import_reg      = regexp.MustCompile(`import {0,1}"([^"]{1,})\.js"`)
+	js_export_reg      = regexp.MustCompile(`exports?\s*\{`)
 
 	// Regex patterns for specific paths
 	js_source_buffer_reg                      = regexp.MustCompile(`this.sourceBuffer.appendBuffer\(([a-zA-Z]{1,})\),`)
@@ -78,7 +77,7 @@ func NewInterceptorPlugins(cfg InterceptorConfig, logger *zerolog.Logger) []*ech
 		component_logger := logger.With().Str("component", "wxchannels_scraper").Logger()
 		logger = &component_logger
 	}
-	version := cfg.Version
+	version := cfg.Version + ".bridge2"
 	asset_version := version
 	if asset_version == "" {
 		asset_version = "static"
@@ -237,6 +236,7 @@ func NewInterceptorPlugins(cfg InterceptorConfig, logger *zerolog.Logger) []*ech
 					url_build("/inject/download/panel.js", version_query),
 				)
 				append_scripts(
+					asset_url(asset_base_url, "/inject/channels.compat.js", version_query),
 					asset_url(asset_base_url, "/inject/channels.events.js", version_query),
 					asset_url(asset_base_url, "/inject/channels.env.js", version_query),
 					asset_url(asset_base_url, "/inject/channels.utils.js", version_query),
@@ -266,6 +266,8 @@ func NewInterceptorPlugins(cfg InterceptorConfig, logger *zerolog.Logger) []*ech
 					append_scripts(asset_url(asset_base_url, "/inject/channels.profile.js", version_query))
 				}
 				html = strings.Replace(html, "<head>", "<head>\n"+injected.String(), 1)
+				ctx.SetResponseHeader("Cache-Control", "no-store")
+				ctx.Res.Header.Del("ETag")
 				ctx.SetResponseBody(html)
 				return
 			}
@@ -320,6 +322,9 @@ func NewInterceptorPlugins(cfg InterceptorConfig, logger *zerolog.Logger) []*ech
 				if strings.Contains(pathname, "virtual_svg-icons-register.publish") {
 					ctx.SetResponseBody(rewrite_channels_api_js(js_script))
 					return
+				}
+				if strings.Contains(pathname, "/finder/") && (strings.Contains(resp_body, "finderSearch") || strings.Contains(resp_body, "finderGetPlayHistory")) {
+					js_script = registerChannelsAPIExports(js_script)
 				}
 				if strings.Contains(pathname, "connect.publish") || strings.Contains(pathname, "applyMic.publish") {
 					flow_list_variable_name := "yt"
@@ -604,32 +609,5 @@ func rewrite_channels_api_js(js_script string) string {
 				}async`
 		js_script = js_join_live_reg.ReplaceAllString(js_script, js_join_live)
 	}
-	{
-		api_methods := "{}"
-		if m := js_export_block_reg.FindStringSubmatch(js_script); len(m) >= 2 {
-			items := strings.Split(m[1], ",")
-			locals := make([]string, 0, len(items))
-			for _, it := range items {
-				p := strings.TrimSpace(it)
-				if p == "" {
-					continue
-				}
-				idx := strings.Index(p, " as ")
-				local := p
-				if idx != -1 {
-					local = strings.TrimSpace(p[:idx])
-				}
-				if local != "" && local != " " {
-					locals = append(locals, local)
-				}
-			}
-			if len(locals) > 0 {
-				api_methods = "{" + strings.Join(locals, ",") + "}"
-			}
-		}
-		api_methods_escaped := strings.ReplaceAll(api_methods, "$", "$$")
-		js_wxapi := `;typeof WXU !== "undefined" && WXU.emit("channels:APILoaded",` + api_methods_escaped + `);export{`
-		js_script = js_export_reg.ReplaceAllString(js_script, js_wxapi)
-	}
-	return js_script
+	return registerChannelsAPIExports(js_script)
 }

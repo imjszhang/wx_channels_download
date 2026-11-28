@@ -841,45 +841,58 @@ var WXBase64 = (() => {
   var WXAPI3 = {};
   var WXAPI4 = {};
   var WXLiveAPI = {};
+  var getMeStore = null;
+
+  // Newer clients expose the active identity through Pinia instead of the
+  // removed mainFinderUsername init field. Resolve it for every request so
+  // switching between WeChat and Finder identities does not leave stale IDs.
+  WXU.getFinderUsername = function () {
+    if (getMeStore) {
+      try {
+        const store = getMeStore();
+        if (store && store.currentAlias && store.currentAlias.username) {
+          return store.currentAlias.username;
+        }
+      } catch (err) {
+        // The exported store can arrive before Pinia is mounted.
+      }
+    }
+    return __wx_username || "";
+  };
+
+  function rememberChannelsAPI(methods) {
+    if (!methods || (typeof methods !== "object" && typeof methods !== "function")) return;
+    // Modules may export these APIs separately. Merge by method name instead of
+    // replacing the entire group when a representative method happens to exist.
+    const groups = [
+      [WXAPI4, ["finderGetFollowList", "finderGetPlayHistory", "finderGetInteractionedFeedList", "finderGetFeedH5Url"]],
+      [WXAPI2, ["finderSearch", "finderPCSearch"]],
+      [WXAPI3, ["finderLiveUserPage", "finderGetLiveInfo"]],
+      [WXLiveAPI, ["joinLive"]],
+      [WXAPI, ["finderInit", "finderGetCommentDetail", "finderGetCommentList", "finderUserPage", "finderGetFeedH5Url"]],
+    ];
+    for (const [target, names] of groups) {
+      if (!names.some((name) => typeof methods[name] === "function")) continue;
+      // Keep the rest of a recognized module available to existing consumers.
+      for (const name of new Set([...Object.keys(methods), ...names])) {
+        const value = methods[name];
+        if (value !== undefined) {
+          target[name] = typeof value === "function" ? value.bind(methods) : value;
+        }
+      }
+    }
+  }
 
   WXU.onAPILoaded((variables) => {
-    const keys = Object.keys(variables);
-    for (let i = 0; i < keys.length; i++) {
-      (() => {
-        const variable = keys[i];
-        const methods = variables[variable];
-        if (methods == null) {
-          return;
-        }
-        if (typeof methods.joinLive === "function") {
-          WXLiveAPI = methods;
-        }
-        // These APIs may be split across multiple exported service instances.
-        // Bind each method to its service so prototype methods keep their receiver.
-        for (const name of [
-          "finderGetFollowList",
-          "finderGetPlayHistory",
-          "finderGetInteractionedFeedList",
-          "finderGetFeedH5Url",
-        ]) {
-          if (typeof methods[name] === "function") {
-            WXAPI4[name] = methods[name].bind(methods);
-          }
-        }
-        if (typeof methods.finderGetCommentDetail === "function") {
-          // console.log("WXU.onAPILoaded", methods);
-          WXAPI = methods;
-          return;
-        }
-        if (typeof methods.finderSearch === "function") {
-          WXAPI2 = methods;
-          return;
-        }
-        if (typeof methods.finderLiveUserPage === "function") {
-          WXAPI3 = methods;
-          return;
-        }
-      })();
+    if (!variables || typeof variables !== "object") {
+      return;
+    }
+    if (typeof variables.useMeStore === "function") {
+      getMeStore = variables.useMeStore;
+    }
+    rememberChannelsAPI(variables);
+    for (const value of Object.values(variables)) {
+      rememberChannelsAPI(value);
     }
   });
   WXU.onUtilsLoaded((methods) => {
@@ -1288,6 +1301,7 @@ ${payload.key || ""}`,
   });
 
   WXU.onInit((data) => {
-    __wx_username = data.mainFinderUsername;
+    __wx_username = data.mainFinderUsername || data.wxUsernameForH5 ||
+      (data.myacct && data.myacct[0] && data.myacct[0].username) || "";
   });
 })();

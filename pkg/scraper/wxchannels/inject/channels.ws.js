@@ -9,6 +9,23 @@ function getShortUri(data) {
   }
   return u.searchParams.get("id");
 }
+function withTimeout(promise, ms, message) {
+  return new Promise(function (resolve, reject) {
+    var timer = setTimeout(function () {
+      reject(new Error(message));
+    }, ms);
+    Promise.resolve(promise).then(
+      function (value) {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      function (err) {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 async function fetchExportIdWithShareId(data) {
   if (!data.url) {
     return [new Error("missing url"), null];
@@ -17,8 +34,16 @@ async function fetchExportIdWithShareId(data) {
   if (!uri) {
     return [new Error("can't get the uri from url, " + data.url), null];
   }
-  await WXU.load_script(WXEnv.assetUrl("/public/axios.min.js"));
-  await WXU.load_script(WXEnv.assetUrl("/wxchannels/inject/getFeedInfo.js"));
+  await withTimeout(
+    WXU.load_script(WXEnv.assetUrl("/public/axios.min.js")),
+    4000,
+    "load axios timed out",
+  );
+  await withTimeout(
+    WXU.load_script(WXEnv.assetUrl("/wxchannels/inject/getFeedInfo.js")),
+    4000,
+    "load getFeedInfo timed out",
+  );
   // await WXU.load_script(WXEnv.assetUrl("/public/merlin.js"));
   if (typeof getFeedInfo !== "function") {
     return [new Error("the getFeedInfo is not a function"), null];
@@ -51,32 +76,33 @@ async function fetchExportIdWithShareId(data) {
   }
 }
 async function fetchFeedProfileWith(data) {
-  if (data.url) {
-    if (data.url.match(/\/sph/)) {
-      var [err, eid] = await fetchExportIdWithShareId(data);
-      if (err) {
-        var m = data.url.match(/\/([a-zA-Z0-9]{1,})$/);
-        if (m && m[1]) {
-          data.eid = m[1];
-        } else {
-          return [err, null];
-        }
-      } else {
-        data.eid = eid;
+  if (data.url && !data.oid && !data.nid && !data.eid) {
+    if (String(data.url).indexOf("/sph") >= 0) {
+      var resolved;
+      try {
+        resolved = await withTimeout(
+          fetchExportIdWithShareId(data),
+          6000,
+          "resolve share link timed out",
+        );
+      } catch (timeoutErr) {
+        return [timeoutErr, null];
       }
+      var err = resolved[0];
+      var eid = resolved[1];
+      if (err || !eid) {
+        return [err || new Error("share link did not return an export id"), null];
+      }
+      data.eid = eid;
     } else {
       try {
         var u = new URL(decodeURIComponent(data.url), window.location.origin);
-        console.log(
-          "WXU.API.decodeBase64ToUint64String",
-          WXU.Base64,
-          WXU.API.decodeBase64ToUint64String,
-        );
+        data.eid = u.searchParams.get("eid") || "";
         data.oid = WXU.Base64.decodeBase64ToUint64String(
-          u.searchParams.get("oid"),
+          u.searchParams.get("oid") || "",
         );
         data.nid = WXU.Base64.decodeBase64ToUint64String(
-          u.searchParams.get("nid"),
+          u.searchParams.get("nid") || "",
         );
       } catch (parseErr) {
         return [
@@ -86,6 +112,16 @@ async function fetchFeedProfileWith(data) {
       }
     }
   }
+  if (!data.eid && !data.oid) {
+    return [new Error("missing oid, nid, and eid"), null];
+  }
+  if (!data.eid && !data.nid) {
+    return [new Error("missing nid"), null];
+  }
+  var objectId = data.eid ? undefined : String(data.oid || "");
+  if (objectId && objectId.indexOf("_") >= 0) {
+    objectId = objectId.split("_")[0];
+  }
   let payload = {
     needObject: 1,
     lastBuffer: "",
@@ -93,15 +129,7 @@ async function fetchFeedProfileWith(data) {
     direction: 2,
     identityScene: 2,
     pullScene: 6,
-    objectid: (() => {
-      if (data.eid) {
-        return undefined;
-      }
-      if (data.oid.includes("_")) {
-        return data.oid.split("_")[0];
-      }
-      return data.oid;
-    })(),
+    objectid: objectId,
     objectNonceId: data.eid ? undefined : data.nid,
     encrypted_objectid: data.eid || "",
   };
@@ -121,13 +149,18 @@ function ChannelsWebsocketClient() {
   let websocket_ = null;
   let connection_promise_ = null;
   let retry_timer_ = null;
-  let my_username = __wx_username;
+  function currentFinderUsername() {
+    return typeof WXU.getFinderUsername === "function"
+      ? WXU.getFinderUsername()
+      : __wx_username;
+  }
+  let my_username = currentFinderUsername();
   const state = {
     connection_status: "disconnected",
   };
 
   WXU.onInit((data) => {
-    my_username = data.mainFinderUsername;
+    my_username = currentFinderUsername() || data.mainFinderUsername || data.wxUsernameForH5;
   });
 
   function set_connection_status(status) {
@@ -228,8 +261,26 @@ function ChannelsWebsocketClient() {
           if (err) {
             return;
           }
-          if (msg.type === "api_call") {
-            methods.__wx_handle_api_call(msg.data, ws);
+          if (msg && msg.type === "api_call" && msg.data && msg.data.id != null) {
+            // A failed or stalled page API must produce one correlated response.
+            let answered = false;
+            const replySocket = {
+              send(body) {
+                if (answered) return;
+                answered = true;
+                if (ws.readyState === WebSocket.OPEN) ws.send(body);
+              },
+            };
+            withTimeout(
+              Promise.resolve().then(() => methods.__wx_handle_api_call(msg.data, replySocket)),
+              msg.data.key === "key:channels:contact_list" ? 18000 : 8000,
+              "视频号页面接口响应超时，请重新打开视频号页面后重试",
+            ).catch((error) => {
+              replySocket.send(JSON.stringify({
+                id: msg.data.id,
+                data: { errCode: 1011, errMsg: (error && error.message) || String(error) },
+              }));
+            });
           }
         };
       });
@@ -278,10 +329,12 @@ function ChannelsWebsocketClient() {
             : "",
           requestId: String(new Date().valueOf()),
         };
+        if (typeof WXU.API2.finderSearch !== "function") {
+          throw new Error("视频号账号搜索接口尚未加载，请打开视频号搜索页面后重试");
+        }
         var r = await WXU.API2.finderSearch(payload);
         console.log("[DOWNLOADER]finderSearch", r, payload);
         /** @type {SearchResp} */
-        var { infoList, objectList } = r.data;
         resp({
           ...r,
           payload,
@@ -291,7 +344,7 @@ function ChannelsWebsocketClient() {
       if (key === "key:channels:feed_list") {
         let payload = {
           username: data.username,
-          finderUsername: __wx_username,
+          finderUsername: currentFinderUsername(),
           lastBuffer: data.next_marker
             ? decodeURIComponent(data.next_marker)
             : "",
@@ -311,7 +364,7 @@ function ChannelsWebsocketClient() {
       if (key === "key:channels:live_replay_list") {
         let payload = {
           username: data.username,
-          finderUsername: __wx_username || data.username,
+          finderUsername: currentFinderUsername() || data.username,
           lastBuffer: data.next_marker
             ? decodeURIComponent(data.next_marker)
             : "",
@@ -343,7 +396,7 @@ function ChannelsWebsocketClient() {
       }
       if (key === "key:channels:follow_list") {
         let payload = {
-          finderUsername: __wx_username,
+          finderUsername: currentFinderUsername(),
           lastBuffer: data.next_marker
             ? decodeURIComponent(data.next_marker)
             : "",
@@ -366,12 +419,18 @@ function ChannelsWebsocketClient() {
       }
       if (key === "key:channels:play_history") {
         let payload = {
-          finderUsername: __wx_username,
+          finderUsername: currentFinderUsername(),
           lastBuffer: data.next_marker
             ? decodeURIComponent(data.next_marker)
             : "",
         };
         try {
+          if (typeof WXU.API4.finderGetPlayHistory !== "function") {
+            throw new Error("视频号观看历史接口尚未加载，请打开观看历史页面后重试");
+          }
+          if (!payload.finderUsername) {
+            throw new Error("视频号账号信息尚未初始化，请等待主窗口加载完成后重试");
+          }
           var r = await WXU.API4.finderGetPlayHistory(payload);
           console.log("[DOWNLOADER]finderGetPlayHistory", r, payload);
           resp({

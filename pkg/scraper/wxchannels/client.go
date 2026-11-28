@@ -315,7 +315,7 @@ func (c *Client) SearchChannelsContact(keyword string, next_marker string) (json
 	clean_keyword := strings.TrimSpace(keyword)
 	cache_key := "channels:contact_list:" + clean_keyword + ":" + next_marker
 	if val, found := c.cache.Get(cache_key); found {
-		if resp, ok := val.(json.RawMessage); ok {
+		if resp, ok := val.(json.RawMessage); ok && cacheableFrontendResponse(resp) {
 			return resp, nil
 		}
 	}
@@ -324,7 +324,9 @@ func (c *Client) SearchChannelsContact(keyword string, next_marker string) (json
 	if err != nil {
 		return nil, err
 	}
-	c.cache.Set(cache_key, resp, 5*time.Minute)
+	if cacheableFrontendResponse(resp) {
+		c.cache.Set(cache_key, resp, 5*time.Minute)
+	}
 	return resp, nil
 }
 
@@ -423,7 +425,7 @@ func (c *Client) FetchChannelsFollowList(next_marker string) (json.RawMessage, e
 func (c *Client) FetchChannelsPlayHistory(next_marker string) (json.RawMessage, error) {
 	cache_key := "channels:play_history:" + next_marker
 	if val, found := c.cache.Get(cache_key); found {
-		if resp, ok := val.(json.RawMessage); ok {
+		if resp, ok := val.(json.RawMessage); ok && cacheableFrontendResponse(resp) {
 			return resp, nil
 		}
 	}
@@ -431,7 +433,9 @@ func (c *Client) FetchChannelsPlayHistory(next_marker string) (json.RawMessage, 
 	if err != nil {
 		return nil, err
 	}
-	c.cache.Set(cache_key, resp, 5*time.Minute)
+	if cacheableFrontendResponse(resp) {
+		c.cache.Set(cache_key, resp, 5*time.Minute)
+	}
 	return resp, nil
 }
 

@@ -99,7 +99,9 @@ func (c *Interceptor) Start() error {
 			}
 		}
 	}
-	if !buildtags.UsingSunnyNet && c.Settings.ProxySetSystem && !c.Settings.ProxyTun {
+	// Honor the explicit system proxy setting even with TUN enabled: more
+	// specific OS routes may bypass TUN, while HTTP clients still use this proxy.
+	if !buildtags.UsingSunnyNet && c.Settings.ProxySetSystem {
 		if err := system.EnableProxy(system.ProxySettings{
 			Device:   c.Settings.ProxyDevice,
 			Hostname: c.Settings.ProxyServerHostname,
@@ -115,7 +117,7 @@ func (c *Interceptor) Start() error {
 }
 
 func (c *Interceptor) Stop() error {
-	if !buildtags.UsingSunnyNet && c.Settings.ProxySetSystem && !c.Settings.ProxyTun {
+	if !buildtags.UsingSunnyNet && c.Settings.ProxySetSystem {
 		arg := system.ProxySettings{
 			Device:   c.Settings.ProxyDevice,
 			Hostname: c.Settings.ProxyServerHostname,
